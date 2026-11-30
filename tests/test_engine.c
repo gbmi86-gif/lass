@@ -1,6 +1,7 @@
 /* engine: download engine tests (tests/test_engine.c) */
 #include "test_common.h"
 #include "test_hls_server.h"
+#include "http.h"
 
 /* ======================================================
    تست ۱۴: Engine — scheduler، batch، clear_completed
@@ -1665,4 +1666,81 @@ void test_engine_midsegment_resume(void) {
     DeleteFileA("tms_out.bin");
     free(body);
     free(got);
+}
+
+/* ======================================================
+   اندازه‌گیری: هزینهٔ خواندن با بافر ۶۴ کیلوبایتی در برابر ۲۵۶ کیلوبایتی روی یک اتصال
+   ====================================================== */
+#define TBR_PORT 18608
+#define TBR_SIZE (64u * 1024u * 1024u)
+
+static double tbr_cpu_ms(void) {
+    FILETIME c, e, k, u;
+    uint64_t kt, ut;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0.0;
+    kt = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime;
+    ut = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;
+    return (double)(kt + ut) / 10000.0;
+}
+
+static void tbr_run(uint32_t bufsz, uint8_t *buf, const char *label) {
+    HTTP_Conn *conn;
+    uint64_t total = 0, reads = 0, shorts = 0;
+    BOOL ok = TRUE;
+    DWORD t0, t1, elapsed;
+    double c0, c1, cpu, mb;
+    conn = http_open_range_status("http://127.0.0.1:18608/bench.bin", NULL, NULL, 0, 0, NULL, NULL);
+    TEST("a connection for the read benchmark opens", conn != NULL);
+    if (!conn) return;
+    c0 = tbr_cpu_ms();
+    t0 = GetTickCount();
+    for (;;) {
+        int n = http_read(conn, buf, (int)bufsz);
+        if (n < 0) {
+            ok = FALSE;
+            break;
+        }
+        if (n == 0) break;
+        reads++;
+        if ((uint32_t)n < bufsz) shorts++;
+        total += (uint64_t)n;
+    }
+    t1 = GetTickCount();
+    c1 = tbr_cpu_ms();
+    http_close(conn);
+    elapsed = t1 - t0;
+    cpu = c1 - c0;
+    mb = (double)total / (1024.0 * 1024.0);
+    printf("[bench] %s blocks: %llu reads (%llu short), %lu ms, %.1f MB/s, cpu %.0f ms (%.2f ms per MB)\n",
+           label, (unsigned long long)reads, (unsigned long long)shorts, (unsigned long)elapsed,
+           elapsed ? mb / (elapsed / 1000.0) : 0.0, cpu, mb > 0.0 ? cpu / mb : 0.0);
+    TEST("the whole body is read through this block size", ok && total == TBR_SIZE);
+}
+
+void test_read_block_cost(void) {
+    uint8_t *body = NULL, *buf64 = NULL, *buf256 = NULL;
+    uint32_t i;
+    SECTION("Read block size: 64 KB and 256 KB reads over one connection, cost and completeness");
+    body = (uint8_t *)malloc(TBR_SIZE);
+    buf64 = (uint8_t *)malloc(64u * 1024u);
+    buf256 = (uint8_t *)malloc(256u * 1024u);
+    if (!body || !buf64 || !buf256) {
+        TEST("memory for the read benchmark", FALSE);
+        free(body);
+        free(buf64);
+        free(buf256);
+        return;
+    }
+    for (i = 0; i < TBR_SIZE; i++) body[i] = (uint8_t)(i * 31u + 7u);
+    if (!hls_test_server_start(TBR_PORT)) {
+        TEST("test server starts", FALSE);
+    } else {
+        hls_test_server_set("/bench.bin", body, TBR_SIZE);
+        tbr_run(64u * 1024u, buf64, "64 KB");
+        tbr_run(256u * 1024u, buf256, "256 KB");
+        hls_test_server_stop();
+    }
+    free(body);
+    free(buf64);
+    free(buf256);
 }
