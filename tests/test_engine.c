@@ -1744,3 +1744,84 @@ void test_read_block_cost(void) {
     free(buf64);
     free(buf256);
 }
+
+/* ======================================================
+   تست: اتصال وسط یک بخش قطع می‌شود؛ تلاش مجدد از بایت ذخیره‌شده، نه از اول بخش
+   ====================================================== */
+#define TDR_PORT  18609
+#define TDR_SIZE  (4u * 1024u * 1024u)
+#define TDR_DROP  (150u * 1024u)
+
+void test_engine_drop_midsegment(void) {
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+    uint8_t *body = NULL, *got = NULL;
+    uint32_t i;
+    DWORD t0;
+    unsigned long long first_start = ~0ULL, v;
+    int k, gets = 0;
+    BOOL completed = FALSE, resumed = FALSE, from_start = FALSE, same = FALSE;
+    FILE *f;
+    size_t n;
+
+    SECTION("Engine: a connection that breaks in the middle of a segment is retried from the saved byte");
+    body = (uint8_t *)malloc(TDR_SIZE);
+    got = (uint8_t *)malloc(TDR_SIZE);
+    if (!body || !got) {
+        TEST("memory for the broken-connection test", FALSE);
+        free(body);
+        free(got);
+        return;
+    }
+    for (i = 0; i < TDR_SIZE; i++) body[i] = (uint8_t)(i * 37u + 11u);
+    DeleteFileA("tdr_out.bin");
+    if (!hls_test_server_start(TDR_PORT)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        free(got);
+        return;
+    }
+    hls_test_server_set("/drop.bin", body, TDR_SIZE);
+    hls_test_server_accept_ranges("/drop.bin");
+    hls_test_server_drop_first("/drop.bin", (int)TDR_DROP);  /* GET اول فقط TDR_DROP بایت می‌فرستد و قطع می‌شود */
+    hls_test_server_reset_hits();
+    hls_test_server_reset_gets("/drop.bin");
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18609/drop.bin", "tdr_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 60000u) {
+            if (dl->state == DL_COMPLETED) {
+                completed = TRUE;
+                break;
+            }
+            if (dl->state == DL_FAILED) break;
+            Sleep(50);
+        }
+        TEST("the broken connection is retried until the download completes", completed);
+        gets = hls_test_server_gets("/drop.bin");
+        first_start = hls_test_server_get_start("/drop.bin", 0);
+        for (k = 1; k < gets && k < 8; k++) {
+            v = hls_test_server_get_start("/drop.bin", k);
+            if (v > first_start && v <= first_start + (unsigned long long)TDR_DROP) resumed = TRUE;
+            if (v == first_start) from_start = TRUE;
+        }
+        TEST("the retry continues inside the broken segment, at a saved byte", resumed);
+        TEST("the broken segment is not requested again from its start", !from_start);
+    }
+    engine_destroy(eng);
+    f = fopen("tdr_out.bin", "rb");
+    if (f && got) {
+        n = fread(got, 1, TDR_SIZE, f);
+        same = (n == TDR_SIZE && memcmp(got, body, TDR_SIZE) == 0);
+    }
+    if (f) fclose(f);
+    TEST("the output equals the original bytes", same);
+    hls_test_server_stop();
+    DeleteFileA("tdr_out.bin");
+    free(body);
+    free(got);
+}

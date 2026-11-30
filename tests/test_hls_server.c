@@ -27,6 +27,7 @@ typedef struct {
     unsigned long long get_start[8]; /* شروع بازهٔ GET های اول */
     BOOL           ranges;           /* TRUE: Accept-Ranges: bytes در پاسخ‌های 200 */
     int            cut;              /* بایت‌هایی که GET اول می‌فرستد و بعد منتظر دروازه می‌ماند */
+    int            drop;             /* بایت‌هایی که GET اول می‌فرستد و بعد اتصال قطع می‌شود */
     int            hits;
 } HlsTsRoute;
 
@@ -184,6 +185,7 @@ static void handle_conn(SOCKET cs) {
     BOOL hold = FALSE;
     BOOL ranges_hdr = FALSE;
     uint32_t cut_now = 0;
+    uint32_t drop_now = 0;
 
     EnterCriticalSection(&g_lock);
     HlsTsRoute *r = route_find(path, FALSE);
@@ -244,6 +246,10 @@ static void handle_conn(SOCKET cs) {
     EnterCriticalSection(&g_lock);
     {
         HlsTsRoute *cr = route_find(path, FALSE);
+        if (cr && cr->drop > 0 && cr->gets == 1 && blen > (uint32_t)cr->drop) {
+            drop_now = (uint32_t)cr->drop;
+            cr->drop = 0;
+        }
         if (cr && cr->cut > 0 && cr->gets == 1 && blen > (uint32_t)cr->cut) {
             cut_now = (uint32_t)cr->cut;
             cr->cut = 0;
@@ -251,7 +257,9 @@ static void handle_conn(SOCKET cs) {
     }
     LeaveCriticalSection(&g_lock);
     send_all(cs, head, (size_t)hl);
-    if (!is_head && cut_now > 0) {
+    if (!is_head && drop_now > 0) {
+        send_all(cs, body, drop_now); /* اتصال همین‌جا تمام می‌شود؛ بقیهٔ بدنه هرگز فرستاده نمی‌شود */
+    } else if (!is_head && cut_now > 0) {
         send_all(cs, body, cut_now);
         if (g_gate) WaitForSingleObject(g_gate, 20000);
         send_all(cs, body + cut_now, blen - cut_now);
@@ -402,5 +410,12 @@ void hls_test_server_cut_first(const char *path, int bytes) {
     EnterCriticalSection(&g_lock);
     HlsTsRoute *r = route_find(path, TRUE);
     if (r) r->cut = bytes;
+    LeaveCriticalSection(&g_lock);
+}
+
+void hls_test_server_drop_first(const char *path, int bytes) {
+    EnterCriticalSection(&g_lock);
+    HlsTsRoute *r = route_find(path, TRUE);
+    if (r) r->drop = bytes;
     LeaveCriticalSection(&g_lock);
 }
