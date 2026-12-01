@@ -89,6 +89,8 @@ int main(void) {
     test_engine_midsegment_resume();
     test_read_block_cost();
     test_engine_drop_midsegment();
+    test_engine_discovery_recovers();
+    test_engine_segment_503_recovers();
     test_media_http();
     test_media_store();
     test_resume_and_zero_byte();

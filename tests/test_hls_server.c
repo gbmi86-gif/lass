@@ -29,6 +29,8 @@ typedef struct {
     int            cut;              /* بایت‌هایی که GET اول می‌فرستد و بعد منتظر دروازه می‌ماند */
     int            drop;             /* بایت‌هایی که GET اول می‌فرستد و بعد اتصال قطع می‌شود */
     int            hits;
+    BOOL           fail_later_only;  /* TRUE: خطا فقط به GET های Range با شروع بیشتر از صفر داده می‌شود */
+    int            fails_served;     /* تعداد پاسخ‌های خطای واقعاً فرستاده‌شده */
 } HlsTsRoute;
 
 static HlsTsRoute       g_routes[HLS_TS_ROUTES];
@@ -83,6 +85,7 @@ void hls_test_server_clear_fail(const char *path) {
         r->fail_status = 0;
         r->fail_left = 0;
         r->fail_retry_after = 0;
+        r->fail_later_only = FALSE;
     }
     LeaveCriticalSection(&g_lock);
 }
@@ -197,9 +200,11 @@ static void handle_conn(SOCKET cs) {
             if (r->gets <= 8) r->get_start[r->gets - 1] = has_range ? rs : 0ULL;
             hold = r->gated && r->gets > r->gate_after;
         }
-        if (r->fail_status != 0 && r->fail_left != 0) {
+        if (r->fail_status != 0 && r->fail_left != 0 &&
+            (!r->fail_later_only || (!is_head && has_range && rs > 0ULL))) {
             status = r->fail_status;
             retry_after = r->fail_retry_after;
+            r->fails_served++;
             if (r->fail_left > 0) r->fail_left--;
         } else if (r->body) {
             status = 200;
@@ -418,4 +423,27 @@ void hls_test_server_drop_first(const char *path, int bytes) {
     HlsTsRoute *r = route_find(path, TRUE);
     if (r) r->drop = bytes;
     LeaveCriticalSection(&g_lock);
+}
+
+/* خطا فقط برای GET هایی که از وسط فایل شروع می‌شوند؛ HEAD و بخش اول سالم می‌مانند */
+void hls_test_server_fail_later_ranges(const char *path, int status, int times, int retry_after_sec) {
+    EnterCriticalSection(&g_lock);
+    HlsTsRoute *r = route_find(path, TRUE);
+    if (r) {
+        r->fail_status = status;
+        r->fail_left = times > 0 ? times : -1;
+        r->fail_retry_after = retry_after_sec > 0 ? retry_after_sec : 0;
+        r->fail_later_only = TRUE;
+        r->fails_served = 0;
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+int hls_test_server_fails_served(const char *path) {
+    int n = 0;
+    EnterCriticalSection(&g_lock);
+    HlsTsRoute *r = route_find(path, FALSE);
+    if (r) n = r->fails_served;
+    LeaveCriticalSection(&g_lock);
+    return n;
 }

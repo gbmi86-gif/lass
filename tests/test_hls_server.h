@@ -32,4 +32,6 @@ void hls_test_server_reset_gets(const char *path);
 void hls_test_server_accept_ranges(const char *path);
 void hls_test_server_cut_first(const char *path, int bytes);
 void hls_test_server_drop_first(const char *path, int bytes);
+void hls_test_server_fail_later_ranges(const char *path, int status, int times, int retry_after_sec);
+int  hls_test_server_fails_served(const char *path);
 #endif /* LASS_TEST_HLS_SERVER_H */

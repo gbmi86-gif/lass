@@ -204,4 +204,6 @@ void test_engine_restart_resume(void);
 void test_engine_midsegment_resume(void);
 void test_read_block_cost(void);
 void test_engine_drop_midsegment(void);
+void test_engine_discovery_recovers(void);
+void test_engine_segment_503_recovers(void);
 #endif /* LASS_TEST_COMMON_H */

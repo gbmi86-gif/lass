@@ -1825,3 +1825,140 @@ void test_engine_drop_midsegment(void) {
     free(body);
     free(got);
 }
+
+/* ======================================================
+   تست: خطای موقت 503 — دانلود بعد از برطرف‌شدن خطا کامل و بایت‌به‌بایت درست تمام می‌شود
+   دو مسیر جدا: (۱) خود discovery، (۲) بخش‌های میانی بعد از discovery موفق
+   ====================================================== */
+#define TTE_PORT_DISC  18610
+#define TTE_PORT_SEG   18611
+#define TTE_SIZE       (4u * 1024u * 1024u)
+#define TTE_FAILS      3
+
+/* فایل خروجی را می‌خواند و با بدنه‌ی اصلی مقایسه می‌کند */
+static BOOL tte_file_equals(const char *name, const uint8_t *body, uint32_t len) {
+    FILE *f = fopen(name, "rb");
+    uint8_t *got;
+    size_t n = 0;
+    BOOL same = FALSE;
+    if (!f) return FALSE;
+    got = (uint8_t *)malloc(len);
+    if (got) {
+        n = fread(got, 1, len, f);
+        same = (n == len && memcmp(got, body, len) == 0);
+        free(got);
+    }
+    fclose(f);
+    return same;
+}
+
+static uint8_t *tte_make_body(void) {
+    uint32_t i;
+    uint8_t *body = (uint8_t *)malloc(TTE_SIZE);
+    if (!body) return NULL;
+    for (i = 0; i < TTE_SIZE; i++) body[i] = (uint8_t)(i * 29u + 5u);
+    return body;
+}
+
+void test_engine_discovery_recovers(void) {
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+    uint8_t *body = NULL;
+    DWORD t0, elapsed = 0;
+    uint32_t max_retry_seen = 0;
+    BOOL completed = FALSE, failed = FALSE;
+
+    SECTION("Engine: a 503 on discovery that clears is retried, then the download completes with correct bytes");
+    body = tte_make_body();
+    if (!body) {
+        TEST("memory for the discovery-recovery test", FALSE);
+        return;
+    }
+    DeleteFileA("tte_disc_out.bin");
+    if (!hls_test_server_start(TTE_PORT_DISC)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        return;
+    }
+    hls_test_server_set("/disc.bin", body, TTE_SIZE);
+    hls_test_server_accept_ranges("/disc.bin");
+    hls_test_server_fail_retry_after("/disc.bin", 503, TTE_FAILS, 1);   /* the first requests fail, each asks for 1 s */
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18610/disc.bin", "tte_disc_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 60000u) {
+            if (dl->launch_retry_count > max_retry_seen) max_retry_seen = dl->launch_retry_count;
+            if (dl->state == DL_COMPLETED) { completed = TRUE; break; }
+            if (dl->state == DL_FAILED) { failed = TRUE; break; }
+            Sleep(20);
+        }
+        elapsed = GetTickCount() - t0;
+        TEST("the server really refused the first requests", hls_test_server_fails_served("/disc.bin") == TTE_FAILS);
+        TEST("a refused discovery is retried, never failed", max_retry_seen >= 1 && !failed);
+        TEST("the download completes once the server recovers", completed);
+        TEST("the Retry-After of 1 s was waited, not skipped", elapsed >= 900u);
+        TEST("a successful launch clears the retry counter", completed && dl->launch_retry_count == 0);
+    }
+    engine_destroy(eng);
+    TEST("the output equals the original bytes", tte_file_equals("tte_disc_out.bin", body, TTE_SIZE));
+    hls_test_server_stop();
+    DeleteFileA("tte_disc_out.bin");
+    DeleteFileA("tte_disc_out.bin.tels");
+    free(body);
+}
+
+void test_engine_segment_503_recovers(void) {
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+    uint8_t *body = NULL;
+    DWORD t0, elapsed = 0;
+    BOOL completed = FALSE, failed = FALSE;
+    uint32_t segs = 0;
+
+    SECTION("Engine: 503 on the later segments clears, every segment retries, the output is exact");
+    body = tte_make_body();
+    if (!body) {
+        TEST("memory for the segment-recovery test", FALSE);
+        return;
+    }
+    DeleteFileA("tte_seg_out.bin");
+    if (!hls_test_server_start(TTE_PORT_SEG)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        return;
+    }
+    hls_test_server_set("/seg503.bin", body, TTE_SIZE);
+    hls_test_server_accept_ranges("/seg503.bin");
+    /* HEAD and the first segment stay healthy; ranges that start after byte 0 fail first */
+    hls_test_server_fail_later_ranges("/seg503.bin", 503, TTE_FAILS, 1);
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18611/seg503.bin", "tte_seg_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 60000u) {
+            if (dl->state == DL_COMPLETED) { completed = TRUE; break; }
+            if (dl->state == DL_FAILED) { failed = TRUE; break; }
+            Sleep(20);
+        }
+        elapsed = GetTickCount() - t0;
+        segs = dl->num_segments;
+        TEST("the download is split into at least two segments", segs >= 2u);
+        TEST("the server really refused later ranges", hls_test_server_fails_served("/seg503.bin") == TTE_FAILS);
+        TEST("the segments retry; the download does not fail", !failed);
+        TEST("the download completes once the server recovers", completed);
+        TEST("the Retry-After of 1 s was waited, not skipped", elapsed >= 900u);
+    }
+    engine_destroy(eng);
+    TEST("the output equals the original bytes", tte_file_equals("tte_seg_out.bin", body, TTE_SIZE));
+    hls_test_server_stop();
+    DeleteFileA("tte_seg_out.bin");
+    DeleteFileA("tte_seg_out.bin.tels");
+    free(body);
+}
