@@ -1962,3 +1962,90 @@ void test_engine_segment_503_recovers(void) {
     DeleteFileA("tte_seg_out.bin.tels");
     free(body);
 }
+
+/* ======================================================
+   تست: اتصال بخش‌ها هرگز باز نمی‌شود (503 همیشگی روی بازه‌های بعدی)
+   بخش اول کامل می‌شود؛ بقیه بعد از سقف تلاش کنار گذاشته می‌شوند، دانلود با علت می‌ایستد،
+   و سرور بعد از آن دیگر زیر فشار درخواست نمی‌ماند.
+   برای کوتاه‌کردن تست، شمارنده‌ی شکست پیاپی هر بخش از 9 شروع می‌شود (مثل پیش‌تنظیم
+   launch_retry_count در تست backoff)؛ شمارش کامل 10 تلاش در test_segment_policy_parks_stuck_range
+   از مسیر واقعی سنجیده می‌شود.
+   ====================================================== */
+#define TEX_PORT   18612
+
+void test_engine_segment_open_exhausted(void) {
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+    uint8_t *body = NULL;
+    DWORD t0;
+    uint32_t i, segs = 0;
+    BOOL failed = FALSE, completed = FALSE, first_done = FALSE;
+    char reason[256];
+    int served_at_stop = 0, served_later = 0;
+
+    SECTION("Engine: segments whose connection never opens are parked, the download stops with a reason");
+    reason[0] = '\0';
+    body = tte_make_body();
+    if (!body) {
+        TEST("memory for the exhaustion test", FALSE);
+        return;
+    }
+    DeleteFileA("tex_out.bin");
+    if (!hls_test_server_start(TEX_PORT)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        return;
+    }
+    hls_test_server_set("/never.bin", body, TTE_SIZE);
+    hls_test_server_accept_ranges("/never.bin");
+    hls_test_server_fail_later_ranges("/never.bin", 503, 0, 1);   /* times 0 = always; each answer asks for 1 s */
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18612/never.bin", "tex_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 90000u) {
+            EnterCriticalSection(&eng->lock);
+            if (dl->state == DL_COMPLETED) completed = TRUE;
+            if (dl->state == DL_FAILED) failed = TRUE;
+            /* after a finish the engine frees the array but num_segments stays non-zero: check the pointer */
+            for (i = 0; dl->segments && i < dl->num_segments; i++) {
+                IDM_Segment *seg = dl->segments[i];
+                if (!seg) continue;
+                EnterCriticalSection(&seg->lock);
+                if (seg->state == SEG_FAILED && seg->consec_failures < 9u) seg->consec_failures = 9u;
+                LeaveCriticalSection(&seg->lock);
+            }
+            LeaveCriticalSection(&eng->lock);
+            if (completed || failed) break;
+            Sleep(50);
+        }
+        EnterCriticalSection(&eng->lock);
+        segs = dl->num_segments;
+        if (segs > 0 && dl->segments && dl->segments[0]) first_done = (dl->segments[0]->state == SEG_COMPLETED);
+        memcpy(reason, dl->fail_reason, sizeof(reason) - 1);
+        reason[sizeof(reason) - 1] = '\0';
+        LeaveCriticalSection(&eng->lock);
+
+        TEST("the download is split into at least two segments", segs >= 2u);
+        served_at_stop = hls_test_server_fails_served("/never.bin");
+        TEST("the server really refused many range requests (at least one full retry cycle)", served_at_stop >= 6);
+        TEST("the download does not complete", !completed);
+        TEST("the download stops as failed once the segments are parked", failed);
+        TEST("the first segment finished before the stop", first_done);
+        TEST("the stop reason says the connection could not be opened", strstr(reason, "could not be opened") != NULL);
+        TEST("the stop reason counts 10 attempts without progress",
+             strstr(reason, "10 attempts") != NULL && strstr(reason, "no progress") != NULL);
+
+        Sleep(2500);   /* a parked segment is left alone: the server sees no more requests */
+        served_later = hls_test_server_fails_served("/never.bin");
+        TEST("after the stop the server is not asked again", served_later == served_at_stop);
+    }
+    engine_destroy(eng);
+    hls_test_server_stop();
+    DeleteFileA("tex_out.bin");
+    DeleteFileA("tex_out.bin.tels");
+    free(body);
+}
