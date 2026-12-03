@@ -2049,3 +2049,185 @@ void test_engine_segment_open_exhausted(void) {
     DeleteFileA("tex_out.bin.tels");
     free(body);
 }
+
+/* ======================================================
+   تست: سروری که اتصال را می‌پذیرد ولی هرگز جواب نمی‌دهد
+   (۱) discovery: timeout یک خطای موقت است؛ دانلود retry می‌شود و fail نمی‌شود
+   (۲) وسط خواندن: بعد از چند timeout بیکاری کلاینت اتصال را رها می‌کند و از بایت ذخیره‌شده ادامه می‌دهد
+   ====================================================== */
+#define TTO_PORT_DISC   18613
+#define TTO_PORT_READ   18614
+#define TTO_SIZE        (4u * 1024u * 1024u)
+#define TTO_CUT         (150u * 1024u)
+#define TTO_BLOCK       (64u * 1024u)
+
+typedef struct {
+    SOCKET ls;
+    HANDLE ev;
+} TTO_Stall;
+
+/* Under Wine, InternetReadFile reports a receive timeout as WSAETIMEDOUT (10060), not as
+   ERROR_INTERNET_TIMEOUT (12002) as Windows does (measured with a standalone WinINet probe).
+   The idle-timeout tolerance in dl_stream_read depends on 12002, so that one check is meaningful
+   on Windows only. */
+static BOOL tto_running_under_wine(void) {
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    return nt != NULL && GetProcAddress(nt, "wine_get_version") != NULL;
+}
+
+/* اولین اتصال را می‌پذیرد و تا علامت ev هیچ‌وقت جواب نمی‌دهد؛ اتصال‌های بعدی در صف listen می‌مانند */
+static DWORD WINAPI tto_stall_proc(LPVOID p) {
+    TTO_Stall *st = (TTO_Stall *)p;
+    SOCKET c = accept(st->ls, NULL, NULL);
+    if (c != INVALID_SOCKET) {
+        WaitForSingleObject(st->ev, 60000);
+        closesocket(c);
+    }
+    return 0;
+}
+
+void test_engine_discovery_timeout_retried(void) {
+    WSADATA wd;
+    SOCKET ls;
+    struct sockaddr_in sa;
+    BOOL listening;
+    TTO_Stall st;
+    HANDLE th = NULL;
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+
+    SECTION("Engine: a server that never answers the discovery is a transient failure, retried not failed");
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(TTO_PORT_DISC);
+    listening = (ls != INVALID_SOCKET) &&
+                bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                listen(ls, 8) == 0;
+    TEST("silent server listening", listening);
+    if (!listening) {
+        if (ls != INVALID_SOCKET) closesocket(ls);
+        return;
+    }
+    st.ls = ls;
+    st.ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    th = CreateThread(NULL, 0, tto_stall_proc, &st, 0, NULL);
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18613/silent.bin", "tto_disc_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        DWORD t0 = GetTickCount(), spent;
+        BOOL first = tea_wait_count(dl, 1, 60000);
+        LONG wait1;
+        spent = GetTickCount() - t0;
+        wait1 = (LONG)(dl->next_launch_retry_at - GetTickCount());
+        TEST("the silent discovery ends in a retry, not in a failure", first && dl->state == DL_QUEUED);
+        TEST("the discovery really waited for the server (a timeout, not an instant refusal)", spent >= 3000u);
+        TEST("the failure carries no final reason yet", dl->fail_reason[0] == '\0');
+        TEST("the retry is scheduled with the first backoff step (about 3 s)", wait1 >= 1500 && wait1 <= 3000);
+    }
+    if (st.ev) SetEvent(st.ev);
+    engine_destroy(eng);
+    if (th) {
+        WaitForSingleObject(th, 10000);
+        CloseHandle(th);
+    }
+    if (st.ev) CloseHandle(st.ev);
+    closesocket(ls);
+    DeleteFileA("tto_disc_out.bin");
+}
+
+void test_engine_read_stall_recovers(void) {
+    IDM_Engine *eng = NULL;
+    IDM_Download *dl = NULL;
+    uint8_t *body = NULL;
+    DWORD t0, t_stall = 0, t_abandon = 0;
+    uint32_t i;
+    int k, gets_after = 0;
+    BOOL partial = FALSE, abandoned = FALSE, completed = FALSE, failed = FALSE;
+    BOOL restarted = FALSE, later_ok = TRUE;
+
+    SECTION("Engine: a transfer that stalls in the middle is abandoned after idle timeouts and continues from the saved byte");
+    body = (uint8_t *)malloc(TTO_SIZE);
+    if (!body) {
+        TEST("memory for the read-stall test", FALSE);
+        return;
+    }
+    for (i = 0; i < TTO_SIZE; i++) body[i] = (uint8_t)(i * 31u + 3u);
+    DeleteFileA("tto_read_out.bin");
+    if (!hls_test_server_start(TTO_PORT_READ)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        return;
+    }
+    hls_test_server_set("/stall.bin", body, TTO_SIZE);
+    hls_test_server_accept_ranges("/stall.bin");
+    hls_test_server_gate_after("/stall.bin", 1);               /* GET #1 is answered; later ones wait at the gate */
+    hls_test_server_cut_first("/stall.bin", (int)TTO_CUT);     /* GET #1 sends TTO_CUT bytes, then stalls at the gate */
+    hls_test_server_reset_gets("/stall.bin");
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18614/stall.bin", "tto_read_out.bin", 1, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 30000u) {
+            if (dl->downloaded >= 100LL * 1024LL) { partial = TRUE; break; }
+            Sleep(20);
+        }
+        t_stall = GetTickCount();
+        TEST("the first part of the body is received before the stall", partial);
+
+        /* the server stays silent; the client must give up on this connection by itself */
+        while (GetTickCount() - t_stall < 40000u) {
+            EnterCriticalSection(&eng->lock);
+            if (dl->segments && dl->num_segments > 0 && dl->segments[0]) {
+                IDM_Segment *seg = dl->segments[0];
+                EnterCriticalSection(&seg->lock);
+                if (seg->retry_count >= 1u) abandoned = TRUE;
+                LeaveCriticalSection(&seg->lock);
+            }
+            LeaveCriticalSection(&eng->lock);
+            if (abandoned || dl->state == DL_COMPLETED || dl->state == DL_FAILED) break;
+            Sleep(50);
+        }
+        t_abandon = GetTickCount() - t_stall;
+        TEST("the client gives up on the stalled connection by itself", abandoned);
+        if (tto_running_under_wine())
+            printf("  [INFO] idle-timeout wait not checked under Wine (it reports WSAETIMEDOUT, not ERROR_INTERNET_TIMEOUT); abandoned after %lu ms\n",
+                   (unsigned long)t_abandon);
+        else
+            TEST("it waited for several idle timeouts first (not an instant error)", abandoned && t_abandon >= 4000u);
+        hls_test_server_release();                             /* the server works again */
+
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 60000u) {
+            if (dl->state == DL_COMPLETED) { completed = TRUE; break; }
+            if (dl->state == DL_FAILED) { failed = TRUE; break; }
+            Sleep(50);
+        }
+        TEST("the download does not fail", !failed);
+        TEST("the download completes after the stall", completed);
+
+        gets_after = hls_test_server_gets("/stall.bin");
+        for (k = 1; k < gets_after && k < 12; k++) {
+            unsigned long long st = hls_test_server_get_start("/stall.bin", k);
+            if (st == 0ULL) restarted = TRUE;
+            if (st < (unsigned long long)TTO_BLOCK || st > (unsigned long long)TTO_CUT) later_ok = FALSE;
+        }
+        TEST("the connection was requested again after the stall", gets_after >= 2);
+        TEST("the retry never starts again from byte 0", gets_after >= 2 && !restarted);
+        TEST("the retry starts inside the part already received (a saved whole block)", gets_after >= 2 && later_ok);
+    }
+    engine_destroy(eng);
+    TEST("the output equals the original bytes", tte_file_equals("tto_read_out.bin", body, TTO_SIZE));
+    hls_test_server_stop();
+    DeleteFileA("tto_read_out.bin");
+    DeleteFileA("tto_read_out.bin.tels");
+    free(body);
+}

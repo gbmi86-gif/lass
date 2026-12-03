@@ -207,4 +207,6 @@ void test_engine_drop_midsegment(void);
 void test_engine_discovery_recovers(void);
 void test_engine_segment_503_recovers(void);
 void test_engine_segment_open_exhausted(void);
+void test_engine_discovery_timeout_retried(void);
+void test_engine_read_stall_recovers(void);
 #endif /* LASS_TEST_COMMON_H */
