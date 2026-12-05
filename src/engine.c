@@ -982,6 +982,20 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                     break;
                 }
 
+                /* checkpoint دوره‌ای: اگر برنامه وسط دانلود بسته شود یا کرش کند، آخرین
+                   موقعیت‌های پایدار روی دیسک مانده است (نه فقط بعد از Pause) */
+                if (eng->checkpoint_ms > 0) {
+                    DWORD ck_now = GetTickCount();
+                    if (dl->checkpoint_tick == 0) {
+                        dl->checkpoint_tick = ck_now;
+                    } else if ((DWORD)(ck_now - dl->checkpoint_tick) >= eng->checkpoint_ms) {
+                        LONGLONG ck_got = dl->downloaded;
+                        dl->checkpoint_tick = ck_now;
+                        if (ck_got != dl->checkpoint_bytes && resume_checkpoint(dl))
+                            dl->checkpoint_bytes = ck_got;
+                    }
+                }
+
                 if (any_failed(dl))
                     auto_retry_failed_segs(dl, 10);
 
@@ -1051,6 +1065,7 @@ IDM_Engine *engine_create(HWND notify_hwnd) {
 
     eng->refs = 2;   /* یک ref صاحب و یک ref برای scheduler_thread */
     eng->max_concurrent = 5;
+    eng->checkpoint_ms  = ENGINE_CHECKPOINT_MS;
     eng->notify_hwnd    = notify_hwnd;
     eng->shutdown       = false;
     eng->queue_head     = NULL;

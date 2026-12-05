@@ -94,6 +94,7 @@ int main(void) {
     test_engine_segment_open_exhausted();
     test_engine_discovery_timeout_retried();
     test_engine_read_stall_recovers();
+    test_engine_checkpoint_while_running();
     test_media_http();
     test_media_store();
     test_resume_and_zero_byte();

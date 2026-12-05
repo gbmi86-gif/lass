@@ -26,7 +26,12 @@ typedef struct {
 bool resume_save(IDM_Download *dl);
 /* Load state from <out_path>.idmstate into dl (already constructed) */
 bool resume_load(IDM_Download *dl);
-/* Delete state file */
+/* Periodic durable checkpoint of a RUNNING download.
+   Order matters: the segment positions are copied first, then the data file is flushed, then the
+   state file is replaced atomically. Every byte below a saved position was written before the copy
+   and is flushed afterwards, so the state never claims a byte that is not on disk. */
+bool resume_checkpoint(IDM_Download *dl);
+/* Delete state file (and a leftover temporary state file) */
 void resume_remove(IDM_Download *dl);
 
 #endif /* IDM_RESUME_H */

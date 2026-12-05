@@ -2231,3 +2231,188 @@ void test_engine_read_stall_recovers(void) {
     DeleteFileA("tto_read_out.bin.tels");
     free(body);
 }
+
+/* ======================================================
+   تست: checkpoint دوره‌ای state حین دانلود
+   - وسط انتقال (بدون Pause) فایل state نوشته می‌شود
+   - موقعیت ذخیره‌شده فقط بایت‌هایی را ادعا می‌کند که واقعاً در فایل موقت هستند
+   - فایل state اتمیک جایگزین می‌شود (فایل .tmp جا نمی‌ماند)
+   - حالتی که کرش باقی می‌گذارد (آخرین checkpoint، بدون Pause) درست ادامه پیدا می‌کند
+   ====================================================== */
+#define TCK_PORT   18615
+#define TCK_SIZE   (4u * 1024u * 1024u)
+#define TCK_CUT    (150u * 1024u)
+
+/* آخرین state روی دیسک را می‌خواند؛ segment ای که از start داده‌شده شروع می‌شود را برمی‌گرداند */
+static BOOL tck_read_state(const char *out_path, unsigned long long start,
+                           IDM_ResumeSeg *found, uint8_t **raw, size_t *raw_len) {
+    char path[512];
+    FILE *f;
+    long len;
+    IDM_ResumeData hd;
+    BOOL ok = FALSE;
+    uint32_t q;
+
+    snprintf(path, sizeof(path), "%s.idmstate", out_path);
+    f = fopen(path, "rb");
+    if (!f) return FALSE;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (raw && raw_len && len > 0) {
+        *raw = (uint8_t *)malloc((size_t)len);
+        if (*raw && fread(*raw, 1, (size_t)len, f) == (size_t)len) *raw_len = (size_t)len;
+        else { free(*raw); *raw = NULL; *raw_len = 0; }
+        fseek(f, 0, SEEK_SET);
+    }
+    if (fread(&hd, sizeof(hd), 1, f) == 1) {
+        for (q = 0; q < hd.num_segments; q++) {
+            IDM_ResumeSeg rs;
+            if (fread(&rs, sizeof(rs), 1, f) != 1) break;
+            if ((unsigned long long)rs.start == start) { *found = rs; ok = TRUE; }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+void test_engine_checkpoint_while_running(void) {
+    IDM_Engine *eng = NULL, *eng2 = NULL;
+    IDM_Download *dl = NULL, *dl2 = NULL;
+    uint8_t *body = NULL, *raw = NULL, *tel = NULL;
+    size_t raw_len = 0;
+    uint32_t i, id = 0;
+    DWORD t0;
+    unsigned long long first_start = 0ULL;
+    int k, gets_after = 0;
+    IDM_ResumeSeg cp;
+    BOOL partial = FALSE, cp_found = FALSE, inside = FALSE, bytes_ok = FALSE, stopped = FALSE;
+    BOOL completed = FALSE, from_start = FALSE, at_cp = FALSE;
+    char tmp_state[600], state_path[600];
+    FILE *f;
+
+    SECTION("Engine: a running download is checkpointed (durable, atomic), and a crash-left state resumes correctly");
+    memset(&cp, 0, sizeof(cp));
+    body = tte_make_body();
+    if (!body) {
+        TEST("memory for the checkpoint test", FALSE);
+        return;
+    }
+    DeleteFileA("tck_out.bin");
+    DeleteFileA("tck_out.bin.idmstate");
+    DeleteFileA("tck_out.bin.idmstate.tmp");
+    if (!hls_test_server_start(TCK_PORT)) {
+        TEST("test server starts", FALSE);
+        free(body);
+        return;
+    }
+    hls_test_server_set("/ck.bin", body, TCK_SIZE);
+    hls_test_server_accept_ranges("/ck.bin");
+    hls_test_server_gate_after("/ck.bin", 1);               /* GET #1 answers; the others wait at the gate */
+    hls_test_server_cut_first("/ck.bin", (int)TCK_CUT);     /* GET #1 sends TCK_CUT bytes, then stalls */
+    hls_test_server_reset_gets("/ck.bin");
+
+    eng = engine_create(NULL);
+    TEST("engine create", eng != NULL);
+    if (eng) eng->checkpoint_ms = 300;                      /* short interval for the test */
+    dl = eng ? engine_add(eng, "http://127.0.0.1:18615/ck.bin", "tck_out.bin", 4, 0) : NULL;
+    TEST("download added", dl != NULL);
+    if (dl) {
+        id = dl->id;
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 30000u) {
+            if (dl->downloaded >= 100LL * 1024LL) { partial = TRUE; break; }
+            Sleep(20);
+        }
+        TEST("the first part of the body is received", partial);
+        first_start = hls_test_server_get_start("/ck.bin", 0);
+
+        /* no Pause: only the periodic checkpoint can have written this state */
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 15000u) {
+            if (tck_read_state("tck_out.bin", first_start, &cp, &raw, &raw_len) &&
+                (unsigned long long)cp.current > first_start) { cp_found = TRUE; break; }
+            free(raw); raw = NULL; raw_len = 0;
+            Sleep(50);
+        }
+        TEST("a checkpoint is written while the download runs (no Pause)", cp_found);
+        inside = cp_found && (unsigned long long)cp.current > first_start &&
+                 (unsigned long long)cp.current <= first_start + (unsigned long long)TCK_CUT;
+        TEST("the checkpoint position lies inside the part already received", inside);
+
+        /* the bytes the state claims must really be in the temporary file */
+        if (inside) {
+            size_t want = (size_t)((unsigned long long)cp.current - first_start);
+            tel = (uint8_t *)malloc(want);
+            f = fopen(dl->temp_path, "rb");
+            if (tel && f && fseek(f, (long)first_start, SEEK_SET) == 0 &&
+                fread(tel, 1, want, f) == want)
+                bytes_ok = (memcmp(tel, body + first_start, want) == 0);
+            if (f) fclose(f);
+            free(tel);
+        }
+        TEST("every byte the checkpoint claims is in the temporary file, unchanged", bytes_ok);
+
+        /* pause now (the server is still stalled); this also rewrites the state as an ordinary Pause does */
+        engine_pause(eng, id);
+        hls_test_server_release();
+        t0 = GetTickCount();
+        while (GetTickCount() - t0 < 20000u) {
+            if (eng->active_count == 0) { stopped = TRUE; break; }
+            Sleep(20);
+        }
+        TEST("the download stops and is PAUSED", stopped && dl->state == DL_PAUSED);
+    }
+    engine_destroy(eng);
+    eng = NULL;
+    dl = NULL;
+
+    snprintf(state_path, sizeof(state_path), "tck_out.bin.idmstate");
+    snprintf(tmp_state, sizeof(tmp_state), "tck_out.bin.idmstate.tmp");
+    TEST("the state file is replaced atomically: no temporary state file is left",
+         GetFileAttributesA(tmp_state) == INVALID_FILE_ATTRIBUTES);
+
+    /* put back exactly what the checkpoint wrote: the state a crash would have left */
+    if (raw && raw_len > 0) {
+        f = fopen(state_path, "wb");
+        if (f) {
+            fwrite(raw, 1, raw_len, f);
+            fclose(f);
+        }
+    }
+    free(raw);
+
+    eng2 = engine_create(NULL);
+    TEST("the restarted engine is created", eng2 != NULL);
+    if (eng2) {
+        hls_test_server_reset_gets("/ck.bin");
+        dl2 = engine_add(eng2, "http://127.0.0.1:18615/ck.bin", "tck_out.bin", 4, 0);
+        TEST("the download is added again and loads the crash-left state", dl2 != NULL && dl2->resume_segs != NULL);
+        if (dl2) {
+            t0 = GetTickCount();
+            while (GetTickCount() - t0 < 60000u) {
+                if (dl2->state == DL_COMPLETED) { completed = TRUE; break; }
+                if (dl2->state == DL_FAILED) break;
+                Sleep(50);
+            }
+            TEST("the restarted download completes", completed);
+            gets_after = hls_test_server_gets("/ck.bin");
+            for (k = 0; k < gets_after && k < 12; k++) {
+                unsigned long long st = hls_test_server_get_start("/ck.bin", k);
+                if (st == first_start) from_start = TRUE;
+                if (cp_found && st == (unsigned long long)cp.current) at_cp = TRUE;
+            }
+            TEST("the segment continues at the checkpoint position", at_cp);
+            TEST("the segment is not fetched again from its start", !from_start);
+        }
+    }
+    engine_destroy(eng2);
+    TEST("the output equals the original bytes", tte_file_equals("tck_out.bin", body, TCK_SIZE));
+    TEST("a finished download leaves no state file", GetFileAttributesA(state_path) == INVALID_FILE_ATTRIBUTES &&
+                                                    GetFileAttributesA(tmp_state) == INVALID_FILE_ATTRIBUTES);
+    hls_test_server_stop();
+    DeleteFileA("tck_out.bin");
+    DeleteFileA("tck_out.bin.tels");
+    free(body);
+    (void)i;
+}

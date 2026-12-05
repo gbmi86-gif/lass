@@ -16,6 +16,7 @@
    یه host واحد میرن — جلوگیری از پر شدن ناگهانی صف WinINet */
 #define ENGINE_HOST_STAGGER_MS 1500
 #define ENGINE_HOST_STAGGER_SLOTS 16
+#define ENGINE_CHECKPOINT_MS 5000u   /* default interval of the durable checkpoint */
 
 /* ======================================================
    IDM_Download  –  one download job
@@ -115,6 +116,11 @@ struct IDM_Download {
     uint32_t         launch_retry_count;
     DWORD             next_launch_retry_at; /* GetTickCount هدف */
 
+    /* checkpoint دوره‌ای state حین دانلود (resume_checkpoint): زمان آخرین checkpoint و
+       مقدار downloaded در همان لحظه؛ اگر چیزی عوض نشده باشد دوباره نوشته نمی‌شود */
+    DWORD             checkpoint_tick;
+    LONGLONG          checkpoint_bytes;
+
     /* Sync */
     CRITICAL_SECTION lock;
 };
@@ -150,6 +156,10 @@ struct IDM_Engine {
        ثابت‌اندازه‌ست، بدون malloc، هزینه‌ی محاسباتی ناچیز. */
     char             host_stagger_name[ENGINE_HOST_STAGGER_SLOTS][128];
     DWORD            host_stagger_at[ENGINE_HOST_STAGGER_SLOTS];
+
+    /* فاصله‌ی checkpoint دوره‌ای state دانلودهای در حال اجرا (ms)؛ 0 = خاموش.
+       پیش‌فرض ENGINE_CHECKPOINT_MS. */
+    DWORD            checkpoint_ms;
 };
 
 /* ======================================================
