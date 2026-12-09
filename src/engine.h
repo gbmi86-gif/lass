@@ -17,6 +17,7 @@
 #define ENGINE_HOST_STAGGER_MS 1500
 #define ENGINE_HOST_STAGGER_SLOTS 16
 #define ENGINE_CHECKPOINT_MS 5000u   /* default interval of the durable checkpoint */
+#define ENGINE_CHECKPOINT_SLOW_MS 50u /* a checkpoint slower than this is logged as a warning */
 
 /* ======================================================
    IDM_Download  –  one download job

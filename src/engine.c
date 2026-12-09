@@ -991,8 +991,18 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                     } else if ((DWORD)(ck_now - dl->checkpoint_tick) >= eng->checkpoint_ms) {
                         LONGLONG ck_got = dl->downloaded;
                         dl->checkpoint_tick = ck_now;
-                        if (ck_got != dl->checkpoint_bytes && resume_checkpoint(dl))
-                            dl->checkpoint_bytes = ck_got;
+                        if (ck_got != dl->checkpoint_bytes) {
+                            DWORD ck_t0 = GetTickCount();
+                            DWORD ck_ms;
+                            if (resume_checkpoint(dl))
+                                dl->checkpoint_bytes = ck_got;
+                            ck_ms = GetTickCount() - ck_t0;
+                            /* the checkpoint runs with the engine lock held: a slow disk shows up here */
+                            if (ck_ms >= ENGINE_CHECKPOINT_SLOW_MS)
+                                LOGW(LOG_MOD_ENGINE,
+                                     "dl#%u checkpoint took %lu ms with the engine lock held (slow disk?)",
+                                     dl->id, (unsigned long)ck_ms);
+                        }
                     }
                 }
 
