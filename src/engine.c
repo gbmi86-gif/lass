@@ -894,6 +894,10 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
 
         EnterCriticalSection(&eng->lock);
 
+        /* at most one checkpoint per pass: its disk flush runs with the engine lock held, so with
+           several downloads due at once the lock is never held for several flushes in a row */
+        BOOL ck_budget = TRUE;
+
         for (IDM_Download *dl = eng->queue_head; dl; dl = dl->next) {
             switch (dl->state) {
 
@@ -988,20 +992,24 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                     DWORD ck_now = GetTickCount();
                     if (dl->checkpoint_tick == 0) {
                         dl->checkpoint_tick = ck_now;
-                    } else if ((DWORD)(ck_now - dl->checkpoint_tick) >= eng->checkpoint_ms) {
+                    } else if (ck_budget && (DWORD)(ck_now - dl->checkpoint_tick) >= eng->checkpoint_ms) {
                         LONGLONG ck_got = dl->downloaded;
                         dl->checkpoint_tick = ck_now;
                         if (ck_got != dl->checkpoint_bytes) {
+                            uint32_t ck_sync = 0, ck_write = 0;
                             DWORD ck_t0 = GetTickCount();
                             DWORD ck_ms;
-                            if (resume_checkpoint(dl))
+                            ck_budget = FALSE;
+                            if (resume_checkpoint_timed(dl, &ck_sync, &ck_write))
                                 dl->checkpoint_bytes = ck_got;
                             ck_ms = GetTickCount() - ck_t0;
                             /* the checkpoint runs with the engine lock held: a slow disk shows up here */
                             if (ck_ms >= ENGINE_CHECKPOINT_SLOW_MS)
                                 LOGW(LOG_MOD_ENGINE,
-                                     "dl#%u checkpoint took %lu ms with the engine lock held (slow disk?)",
-                                     dl->id, (unsigned long)ck_ms);
+                                     "dl#%u checkpoint took %lu ms with the engine lock held "
+                                     "(data flush %lu ms, state file %lu ms)",
+                                     dl->id, (unsigned long)ck_ms,
+                                     (unsigned long)ck_sync, (unsigned long)ck_write);
                         }
                     }
                 }

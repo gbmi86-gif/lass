@@ -57,7 +57,7 @@ static uint32_t snapshot_segments(IDM_Download *dl, IDM_ResumeSeg **out) {
 /* Writes the state to <state>.tmp, commits it to disk, then replaces <state> in one step:
    a crash while writing leaves the previous complete state file in place. */
 static bool write_state_file(IDM_Download *dl, const IDM_ResumeSeg *segs, uint32_t n,
-                             uint64_t downloaded) {
+                             uint64_t downloaded, bool write_through) {
     char state_path[IDM_MAX_PATH];
     char tmp_path[IDM_MAX_PATH + 8];
     FILE *f;
@@ -88,7 +88,7 @@ static bool write_state_file(IDM_Download *dl, const IDM_ResumeSeg *segs, uint32
 
     if (!ok) { DeleteFileA(tmp_path); return false; }
     if (!MoveFileExA(tmp_path, state_path,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                     MOVEFILE_REPLACE_EXISTING | (write_through ? MOVEFILE_WRITE_THROUGH : 0))) {
         DeleteFileA(tmp_path);
         return false;
     }
@@ -118,25 +118,37 @@ bool resume_save(IDM_Download *dl) {
         DeleteFileA(state_path);
         return false;
     }
-    ok = write_state_file(dl, snap, n, (uint64_t)dl->downloaded);
+    ok = write_state_file(dl, snap, n, (uint64_t)dl->downloaded, true);
     free(snap);
     return ok;
 }
 
-bool resume_checkpoint(IDM_Download *dl) {
+bool resume_checkpoint_timed(IDM_Download *dl, uint32_t *sync_ms, uint32_t *write_ms) {
     IDM_ResumeSeg *snap = NULL;
     uint64_t downloaded;
     uint32_t n;
+    DWORD t0, t1, t2;
     bool ok;
 
+    if (sync_ms)  *sync_ms  = 0;
+    if (write_ms) *write_ms = 0;
     if (!dl || dl->num_segments == 0 || !dl->segments) return false;
     downloaded = (uint64_t)dl->downloaded;
     n = snapshot_segments(dl, &snap);          /* 1: positions first */
     if (n == 0) return false;
+    t0 = GetTickCount();
     fw_sync(dl->writer);                       /* 2: then flush the data they point into */
-    ok = write_state_file(dl, snap, n, downloaded);   /* 3: then replace the state atomically */
+    t1 = GetTickCount();
+    ok = write_state_file(dl, snap, n, downloaded, false);   /* 3: then replace the state atomically */
+    t2 = GetTickCount();
     free(snap);
+    if (sync_ms)  *sync_ms  = (uint32_t)(t1 - t0);
+    if (write_ms) *write_ms = (uint32_t)(t2 - t1);
     return ok;
+}
+
+bool resume_checkpoint(IDM_Download *dl) {
+    return resume_checkpoint_timed(dl, NULL, NULL);
 }
 
 /* ======================================================

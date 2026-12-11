@@ -31,6 +31,12 @@ bool resume_load(IDM_Download *dl);
    state file is replaced atomically. Every byte below a saved position was written before the copy
    and is flushed afterwards, so the state never claims a byte that is not on disk. */
 bool resume_checkpoint(IDM_Download *dl);
+/* Same, and reports how long the two disk phases took (milliseconds; either pointer may be NULL):
+   sync_ms  = flushing the data file, write_ms = writing and committing the state file.
+   A checkpoint replaces the state file without WRITE_THROUGH: the new file is committed before the
+   rename, so a power cut leaves the old or the new complete state, never a torn one; only the
+   durability of the very newest rename is best-effort. Pause and failure saves stay write-through. */
+bool resume_checkpoint_timed(IDM_Download *dl, uint32_t *sync_ms, uint32_t *write_ms);
 /* Delete state file (and a leftover temporary state file) */
 void resume_remove(IDM_Download *dl);
 
