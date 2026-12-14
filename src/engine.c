@@ -588,6 +588,7 @@ static DWORD WINAPI launch_thread_impl(LPVOID param) {
         uint32_t nseg        = dl->num_segments;
 
         dl->segments = alloc_seg_array(nseg);
+        dl->run_gen++;
         if (!dl->segments) goto fail;
 
         dl->writer = fw_open(dl->temp_path, dl->total_size, true);
@@ -627,6 +628,7 @@ static DWORD WINAPI launch_thread_impl(LPVOID param) {
                         : 1;
         dl->num_segments = nseg;
         dl->segments     = alloc_seg_array(nseg);
+        dl->run_gen++;
         if (!dl->segments) goto fail;
 
         dl->writer = fw_open(dl->temp_path, dl->total_size, true);
@@ -897,6 +899,11 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
         /* at most one checkpoint per pass: its disk flush runs with the engine lock held, so with
            several downloads due at once the lock is never held for several flushes in a row */
         BOOL ck_budget = TRUE;
+        IDM_CheckpointJob ck_job;
+        BOOL ck_have = FALSE;
+        LONGLONG ck_job_bytes = 0;
+        DWORD ck_begin_ms = 0;
+        memset(&ck_job, 0, sizeof(ck_job));
 
         for (IDM_Download *dl = eng->queue_head; dl; dl = dl->next) {
             switch (dl->state) {
@@ -996,20 +1003,16 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                         LONGLONG ck_got = dl->downloaded;
                         dl->checkpoint_tick = ck_now;
                         if (ck_got != dl->checkpoint_bytes) {
-                            uint32_t ck_sync = 0, ck_write = 0;
                             DWORD ck_t0 = GetTickCount();
-                            DWORD ck_ms;
                             ck_budget = FALSE;
-                            if (resume_checkpoint_timed(dl, &ck_sync, &ck_write))
-                                dl->checkpoint_bytes = ck_got;
-                            ck_ms = GetTickCount() - ck_t0;
-                            /* the checkpoint runs with the engine lock held: a slow disk shows up here */
-                            if (ck_ms >= ENGINE_CHECKPOINT_SLOW_MS)
-                                LOGW(LOG_MOD_ENGINE,
-                                     "dl#%u checkpoint took %lu ms with the engine lock held "
-                                     "(data flush %lu ms, state file %lu ms)",
-                                     dl->id, (unsigned long)ck_ms,
-                                     (unsigned long)ck_sync, (unsigned long)ck_write);
+                            /* begin only: the slow flush runs after the pass, without the engine lock */
+                            if (resume_checkpoint_begin(dl, &ck_job)) {
+                                ck_have = TRUE;
+                                ck_job_bytes = ck_got;
+                            } else {
+                                resume_checkpoint_release(&ck_job);
+                            }
+                            ck_begin_ms = GetTickCount() - ck_t0;
                         }
                     }
                 }
@@ -1066,6 +1069,31 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                 /* DL_PAUSED, DL_COMPLETED, DL_CANCELLED, DL_LAUNCHING و بقیه */
                 break;
             }
+        }
+
+        /* the checkpoint's disk flush runs here, with the engine lock released. The job holds copied positions
+           and its own handle to the data file, so pause, completion or removal during the flush cannot
+           race with it; before the state file is written the download is looked up again under the lock. */
+        if (ck_have) {
+            uint32_t ck_flush_ms = 0, ck_write_ms = 0;
+            IDM_Download *cd;
+            LeaveCriticalSection(&eng->lock);
+            ck_flush_ms = resume_checkpoint_flush(&ck_job);
+            EnterCriticalSection(&eng->lock);
+            for (cd = eng->queue_head; cd; cd = cd->next)
+                if (cd->id == ck_job.dl_id) break;
+            if (resume_checkpoint_same(&ck_job, cd)) {
+                if (resume_checkpoint_commit(&ck_job, &ck_write_ms))
+                    cd->checkpoint_bytes = ck_job_bytes;
+                if (ck_begin_ms + ck_write_ms >= ENGINE_CHECKPOINT_SLOW_MS)
+                    LOGW(LOG_MOD_ENGINE,
+                         "dl#%u checkpoint held the engine lock for %lu ms (copy %lu ms, state file %lu ms); "
+                         "the data flush of %lu ms ran without the lock",
+                         ck_job.dl_id, (unsigned long)(ck_begin_ms + ck_write_ms),
+                         (unsigned long)ck_begin_ms, (unsigned long)ck_write_ms,
+                         (unsigned long)ck_flush_ms);
+            }
+            resume_checkpoint_release(&ck_job);
         }
 
         LeaveCriticalSection(&eng->lock);

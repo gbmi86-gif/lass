@@ -140,6 +140,15 @@ void fw_sync(IDM_FileWriter *fw) {
     FlushFileBuffers(fw->hFile);
 }
 
+void *fw_dup_handle(IDM_FileWriter *fw) {
+    HANDLE dup = NULL;
+    if (!fw || fw->hFile == INVALID_HANDLE_VALUE) return NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), fw->hFile, GetCurrentProcess(), &dup,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+        return NULL;
+    return (void *)dup;
+}
+
 /* ======================================================
    Get current file size
    ====================================================== */

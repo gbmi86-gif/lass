@@ -2150,6 +2150,7 @@ void test_engine_read_stall_recovers(void) {
     int k, gets_after = 0;
     BOOL partial = FALSE, abandoned = FALSE, completed = FALSE, failed = FALSE;
     BOOL restarted = FALSE, later_ok = TRUE;
+    uint32_t retries_before = 0;
 
     SECTION("Engine: a transfer that stalls in the middle is abandoned after idle timeouts and continues from the saved byte");
     body = (uint8_t *)malloc(TTO_SIZE);
@@ -2183,13 +2184,24 @@ void test_engine_read_stall_recovers(void) {
         t_stall = GetTickCount();
         TEST("the first part of the body is received before the stall", partial);
 
+        /* baseline: a retry before the stall (a slow first connect on the one-connection test server) must not
+           count as giving up on the stalled connection */
+        EnterCriticalSection(&eng->lock);
+        if (dl->segments && dl->num_segments > 0 && dl->segments[0]) {
+            IDM_Segment *seg0 = dl->segments[0];
+            EnterCriticalSection(&seg0->lock);
+            retries_before = seg0->retry_count;
+            LeaveCriticalSection(&seg0->lock);
+        }
+        LeaveCriticalSection(&eng->lock);
+
         /* the server stays silent; the client must give up on this connection by itself */
         while (GetTickCount() - t_stall < 40000u) {
             EnterCriticalSection(&eng->lock);
             if (dl->segments && dl->num_segments > 0 && dl->segments[0]) {
                 IDM_Segment *seg = dl->segments[0];
                 EnterCriticalSection(&seg->lock);
-                if (seg->retry_count >= 1u) abandoned = TRUE;
+                if (seg->retry_count > retries_before) abandoned = TRUE;
                 LeaveCriticalSection(&seg->lock);
             }
             LeaveCriticalSection(&eng->lock);
@@ -2198,9 +2210,10 @@ void test_engine_read_stall_recovers(void) {
         }
         t_abandon = GetTickCount() - t_stall;
         TEST("the client gives up on the stalled connection by itself", abandoned);
+        printf("  [INFO] stalled connection abandoned after %lu ms (retries before the stall: %lu)\n",
+               (unsigned long)t_abandon, (unsigned long)retries_before);
         if (tto_running_under_wine())
-            printf("  [INFO] idle-timeout wait not checked under Wine (it reports WSAETIMEDOUT, not ERROR_INTERNET_TIMEOUT); abandoned after %lu ms\n",
-                   (unsigned long)t_abandon);
+            printf("  [INFO] idle-timeout wait not checked under Wine (it reports WSAETIMEDOUT, not ERROR_INTERNET_TIMEOUT)\n");
         else
             TEST("it waited for several idle timeouts first (not an instant error)", abandoned && t_abandon >= 4000u);
         hls_test_server_release();                             /* the server works again */
@@ -2289,10 +2302,13 @@ void test_engine_checkpoint_while_running(void) {
     BOOL partial = FALSE, cp_found = FALSE, inside = FALSE, bytes_ok = FALSE, stopped = FALSE;
     BOOL completed = FALSE, from_start = FALSE, at_cp = FALSE;
     char tmp_state[600], state_path[600];
+    IDM_CheckpointJob job;
+    BOOL job_ready = FALSE;
     FILE *f;
 
     SECTION("Engine: a running download is checkpointed (durable, atomic), and a crash-left state resumes correctly");
     memset(&cp, 0, sizeof(cp));
+    memset(&job, 0, sizeof(job));
     body = tte_make_body();
     if (!body) {
         TEST("memory for the checkpoint test", FALSE);
@@ -2353,6 +2369,16 @@ void test_engine_checkpoint_while_running(void) {
         }
         TEST("every byte the checkpoint claims is in the temporary file, unchanged", bytes_ok);
 
+        /* the three-phase API: a job prepared from the running download is recognised as the same download ... */
+        job_ready = resume_checkpoint_begin(dl, &job);
+        TEST("a checkpoint job can be prepared from the running download",
+             job_ready && job.data_handle != NULL && resume_checkpoint_same(&job, dl));
+        if (job_ready) {
+            dl->run_gen++;                  /* a later run of the same download ... */
+            TEST("a job from an earlier run of the same download is stale", !resume_checkpoint_same(&job, dl));
+            dl->run_gen--;
+        }
+
         /* pause now (the server is still stalled); this also rewrites the state as an ordinary Pause does */
         engine_pause(eng, id);
         hls_test_server_release();
@@ -2362,6 +2388,14 @@ void test_engine_checkpoint_while_running(void) {
             Sleep(20);
         }
         TEST("the download stops and is PAUSED", stopped && dl->state == DL_PAUSED);
+        /* ... and after the pause (the writer is closed, the segments are gone) the same job is stale */
+        TEST("a job prepared before the pause is recognised as stale after it",
+             job_ready && !resume_checkpoint_same(&job, dl));
+        if (job_ready) {
+            uint32_t fl_ms = resume_checkpoint_flush(&job);   /* the duplicate handle outlives the writer */
+            TEST("flushing through the duplicate handle after the writer was closed is harmless", fl_ms < 60000u);
+        }
+        resume_checkpoint_release(&job);
     }
     engine_destroy(eng);
     eng = NULL;

@@ -56,7 +56,8 @@ static uint32_t snapshot_segments(IDM_Download *dl, IDM_ResumeSeg **out) {
 
 /* Writes the state to <state>.tmp, commits it to disk, then replaces <state> in one step:
    a crash while writing leaves the previous complete state file in place. */
-static bool write_state_file(IDM_Download *dl, const IDM_ResumeSeg *segs, uint32_t n,
+static bool write_state_file(const char *url, const char *out_path, uint64_t total_size,
+                             const IDM_ResumeSeg *segs, uint32_t n,
                              uint64_t downloaded, bool write_through) {
     char state_path[IDM_MAX_PATH];
     char tmp_path[IDM_MAX_PATH + 8];
@@ -64,7 +65,7 @@ static bool write_state_file(IDM_Download *dl, const IDM_ResumeSeg *segs, uint32
     bool ok;
     IDM_ResumeData hdr = {0};
 
-    make_state_path(dl->out_path, state_path, sizeof(state_path));
+    make_state_path(out_path, state_path, sizeof(state_path));
     if (state_path[0] == '\0') return false;
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", state_path);
 
@@ -74,11 +75,11 @@ static bool write_state_file(IDM_Download *dl, const IDM_ResumeSeg *segs, uint32
     hdr.magic        = RESUME_MAGIC;
     hdr.version      = RESUME_VERSION;
     hdr.num_segments = (uint16_t)n;
-    hdr.total_size   = dl->total_size;
+    hdr.total_size   = total_size;
     hdr.downloaded   = downloaded;
     /* memcpy + explicit null because src and dst have exactly the same size */
-    memcpy(hdr.url,      dl->url,      IDM_MAX_URL  - 1); hdr.url[IDM_MAX_URL-1]       = '\0';
-    memcpy(hdr.out_path, dl->out_path, IDM_MAX_PATH - 1); hdr.out_path[IDM_MAX_PATH-1] = '\0';
+    memcpy(hdr.url,      url,      IDM_MAX_URL  - 1); hdr.url[IDM_MAX_URL-1]       = '\0';
+    memcpy(hdr.out_path, out_path, IDM_MAX_PATH - 1); hdr.out_path[IDM_MAX_PATH-1] = '\0';
 
     ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
     for (uint32_t i = 0; ok && i < n; i++)
@@ -118,37 +119,74 @@ bool resume_save(IDM_Download *dl) {
         DeleteFileA(state_path);
         return false;
     }
-    ok = write_state_file(dl, snap, n, (uint64_t)dl->downloaded, true);
+    ok = write_state_file(dl->url, dl->out_path, dl->total_size, snap, n, (uint64_t)dl->downloaded, true);
     free(snap);
     return ok;
 }
 
-bool resume_checkpoint_timed(IDM_Download *dl, uint32_t *sync_ms, uint32_t *write_ms) {
-    IDM_ResumeSeg *snap = NULL;
-    uint64_t downloaded;
-    uint32_t n;
-    DWORD t0, t1, t2;
-    bool ok;
-
-    if (sync_ms)  *sync_ms  = 0;
-    if (write_ms) *write_ms = 0;
+bool resume_checkpoint_begin(IDM_Download *dl, IDM_CheckpointJob *job) {
+    if (!job) return false;
+    memset(job, 0, sizeof(*job));
     if (!dl || dl->num_segments == 0 || !dl->segments) return false;
-    downloaded = (uint64_t)dl->downloaded;
-    n = snapshot_segments(dl, &snap);          /* 1: positions first */
-    if (n == 0) return false;
-    t0 = GetTickCount();
-    fw_sync(dl->writer);                       /* 2: then flush the data they point into */
-    t1 = GetTickCount();
-    ok = write_state_file(dl, snap, n, downloaded, false);   /* 3: then replace the state atomically */
-    t2 = GetTickCount();
-    free(snap);
-    if (sync_ms)  *sync_ms  = (uint32_t)(t1 - t0);
-    if (write_ms) *write_ms = (uint32_t)(t2 - t1);
+    job->downloaded = (uint64_t)dl->downloaded;
+    job->n = snapshot_segments(dl, &job->segs);       /* positions first */
+    if (job->n == 0) return false;
+    job->data_handle  = fw_dup_handle(dl->writer);     /* then a handle to flush later */
+    job->total_size   = dl->total_size;
+    job->num_segments = dl->num_segments;
+    job->dl_id        = dl->id;
+    job->run_gen      = dl->run_gen;
+    job->seg_array    = dl->segments;
+    job->writer       = dl->writer;
+    memcpy(job->url,      dl->url,      sizeof(job->url));      job->url[sizeof(job->url) - 1]           = '\0';
+    memcpy(job->out_path, dl->out_path, sizeof(job->out_path)); job->out_path[sizeof(job->out_path) - 1] = '\0';
+    return true;
+}
+
+uint32_t resume_checkpoint_flush(IDM_CheckpointJob *job) {
+    DWORD t0 = GetTickCount();
+    if (job && job->data_handle) FlushFileBuffers((HANDLE)job->data_handle);
+    return (uint32_t)(GetTickCount() - t0);
+}
+
+bool resume_checkpoint_same(const IDM_CheckpointJob *job, const IDM_Download *dl) {
+    return job && dl && job->segs &&
+           dl->state == DL_DOWNLOADING &&
+           dl->id == job->dl_id &&
+           dl->run_gen == job->run_gen &&
+           (const void *)dl->segments == job->seg_array &&
+           (const void *)dl->writer == job->writer &&
+           dl->num_segments == job->num_segments;
+}
+
+bool resume_checkpoint_commit(const IDM_CheckpointJob *job, uint32_t *write_ms) {
+    DWORD t0 = GetTickCount();
+    bool ok;
+    if (write_ms) *write_ms = 0;
+    if (!job || !job->segs || job->n == 0) return false;
+    ok = write_state_file(job->url, job->out_path, job->total_size, job->segs, job->n,
+                          job->downloaded, false);
+    if (write_ms) *write_ms = (uint32_t)(GetTickCount() - t0);
     return ok;
+}
+
+void resume_checkpoint_release(IDM_CheckpointJob *job) {
+    if (!job) return;
+    if (job->data_handle) CloseHandle((HANDLE)job->data_handle);
+    free(job->segs);
+    job->data_handle = NULL;
+    job->segs = NULL;
+    job->n = 0;
 }
 
 bool resume_checkpoint(IDM_Download *dl) {
-    return resume_checkpoint_timed(dl, NULL, NULL);
+    IDM_CheckpointJob job;
+    bool ok = false;
+    if (!resume_checkpoint_begin(dl, &job)) { resume_checkpoint_release(&job); return false; }
+    resume_checkpoint_flush(&job);
+    ok = resume_checkpoint_commit(&job, NULL);
+    resume_checkpoint_release(&job);
+    return ok;
 }
 
 /* ======================================================

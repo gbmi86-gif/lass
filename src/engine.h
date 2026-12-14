@@ -121,6 +121,7 @@ struct IDM_Download {
        مقدار downloaded در همان لحظه؛ اگر چیزی عوض نشده باشد دوباره نوشته نمی‌شود */
     DWORD             checkpoint_tick;
     LONGLONG          checkpoint_bytes;
+    uint32_t          run_gen;          /* +1 each time the segment array is created (a new run of this download) */
 
     /* Sync */
     CRITICAL_SECTION lock;
