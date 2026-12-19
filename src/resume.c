@@ -54,20 +54,13 @@ static uint32_t snapshot_segments(IDM_Download *dl, IDM_ResumeSeg **out) {
     return n;
 }
 
-/* Writes the state to <state>.tmp, commits it to disk, then replaces <state> in one step:
-   a crash while writing leaves the previous complete state file in place. */
-static bool write_state_file(const char *url, const char *out_path, uint64_t total_size,
-                             const IDM_ResumeSeg *segs, uint32_t n,
-                             uint64_t downloaded, bool write_through) {
-    char state_path[IDM_MAX_PATH];
-    char tmp_path[IDM_MAX_PATH + 8];
+/* Writes the state to tmp_path and commits it to disk. */
+static bool write_state_tmp(const char *tmp_path, const char *url, const char *out_path,
+                            uint64_t total_size, const IDM_ResumeSeg *segs, uint32_t n,
+                            uint64_t downloaded) {
     FILE *f;
     bool ok;
     IDM_ResumeData hdr = {0};
-
-    make_state_path(out_path, state_path, sizeof(state_path));
-    if (state_path[0] == '\0') return false;
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", state_path);
 
     f = fopen(tmp_path, "wb");
     if (!f) return false;
@@ -86,14 +79,33 @@ static bool write_state_file(const char *url, const char *out_path, uint64_t tot
         ok = (fwrite(&segs[i], sizeof(segs[i]), 1, f) == 1);
     ok = ok && fflush(f) == 0 && _commit(_fileno(f)) == 0;
     fclose(f);
+    if (!ok) DeleteFileA(tmp_path);
+    return ok;
+}
 
-    if (!ok) { DeleteFileA(tmp_path); return false; }
+/* Replaces the state file by the committed tmp file in one step: a crash leaves the old or the new file. */
+static bool replace_state(const char *tmp_path, const char *out_path, bool write_through) {
+    char state_path[IDM_MAX_PATH];
+    make_state_path(out_path, state_path, sizeof(state_path));
+    if (state_path[0] == '\0') { DeleteFileA(tmp_path); return false; }
     if (!MoveFileExA(tmp_path, state_path,
                      MOVEFILE_REPLACE_EXISTING | (write_through ? MOVEFILE_WRITE_THROUGH : 0))) {
         DeleteFileA(tmp_path);
         return false;
     }
     return true;
+}
+
+static bool write_state_file(const char *url, const char *out_path, uint64_t total_size,
+                             const IDM_ResumeSeg *segs, uint32_t n,
+                             uint64_t downloaded, bool write_through) {
+    char state_path[IDM_MAX_PATH];
+    char tmp_path[IDM_MAX_PATH + 16];
+    make_state_path(out_path, state_path, sizeof(state_path));
+    if (state_path[0] == '\0') return false;
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", state_path);
+    if (!write_state_tmp(tmp_path, url, out_path, total_size, segs, n, downloaded)) return false;
+    return replace_state(tmp_path, out_path, write_through);
 }
 
 bool resume_save(IDM_Download *dl) {
@@ -125,6 +137,7 @@ bool resume_save(IDM_Download *dl) {
 }
 
 bool resume_checkpoint_begin(IDM_Download *dl, IDM_CheckpointJob *job) {
+    char state_path[IDM_MAX_PATH];
     if (!job) return false;
     memset(job, 0, sizeof(*job));
     if (!dl || dl->num_segments == 0 || !dl->segments) return false;
@@ -140,13 +153,25 @@ bool resume_checkpoint_begin(IDM_Download *dl, IDM_CheckpointJob *job) {
     job->writer       = dl->writer;
     memcpy(job->url,      dl->url,      sizeof(job->url));      job->url[sizeof(job->url) - 1]           = '\0';
     memcpy(job->out_path, dl->out_path, sizeof(job->out_path)); job->out_path[sizeof(job->out_path) - 1] = '\0';
+    make_state_path(job->out_path, state_path, sizeof(state_path));
+    snprintf(job->tmp_path, sizeof(job->tmp_path), "%s.ck.tmp", state_path);
     return true;
 }
 
 uint32_t resume_checkpoint_flush(IDM_CheckpointJob *job) {
-    DWORD t0 = GetTickCount();
-    if (job && job->data_handle) FlushFileBuffers((HANDLE)job->data_handle);
-    return (uint32_t)(GetTickCount() - t0);
+    DWORD t0, t1, t2;
+    if (!job || !job->segs) return 0;
+    t0 = GetTickCount();
+    if (job->data_handle) FlushFileBuffers((HANDLE)job->data_handle);   /* 1: the data first */
+    t1 = GetTickCount();
+    /* 2: then the new state, to its own temporary file, committed to disk */
+    job->tmp_ready = (job->tmp_path[0] != '\0') &&
+                     write_state_tmp(job->tmp_path, job->url, job->out_path, job->total_size,
+                                     job->segs, job->n, job->downloaded);
+    t2 = GetTickCount();
+    job->flush_ms = (uint32_t)(t1 - t0);
+    job->tmp_ms   = (uint32_t)(t2 - t1);
+    return job->flush_ms + job->tmp_ms;
 }
 
 bool resume_checkpoint_same(const IDM_CheckpointJob *job, const IDM_Download *dl) {
@@ -159,19 +184,21 @@ bool resume_checkpoint_same(const IDM_CheckpointJob *job, const IDM_Download *dl
            dl->num_segments == job->num_segments;
 }
 
-bool resume_checkpoint_commit(const IDM_CheckpointJob *job, uint32_t *write_ms) {
+bool resume_checkpoint_commit(IDM_CheckpointJob *job, uint32_t *rename_ms) {
     DWORD t0 = GetTickCount();
     bool ok;
-    if (write_ms) *write_ms = 0;
-    if (!job || !job->segs || job->n == 0) return false;
-    ok = write_state_file(job->url, job->out_path, job->total_size, job->segs, job->n,
-                          job->downloaded, false);
-    if (write_ms) *write_ms = (uint32_t)(GetTickCount() - t0);
+    if (rename_ms) *rename_ms = 0;
+    if (!job || !job->segs || !job->tmp_ready) return false;
+    ok = replace_state(job->tmp_path, job->out_path, false);   /* a rename: the tmp file is gone either way */
+    job->tmp_ready = false;
+    if (rename_ms) *rename_ms = (uint32_t)(GetTickCount() - t0);
     return ok;
 }
 
 void resume_checkpoint_release(IDM_CheckpointJob *job) {
     if (!job) return;
+    if (job->tmp_ready && job->tmp_path[0]) DeleteFileA(job->tmp_path);   /* written but never committed */
+    job->tmp_ready = false;
     if (job->data_handle) CloseHandle((HANDLE)job->data_handle);
     free(job->segs);
     job->data_handle = NULL;
@@ -253,5 +280,7 @@ void resume_remove(IDM_Download *dl) {
     make_state_path(dl->out_path, state_path, sizeof(state_path));
     DeleteFileA(state_path);
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", state_path);
+    DeleteFileA(tmp_path);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.ck.tmp", state_path);
     DeleteFileA(tmp_path);
 }

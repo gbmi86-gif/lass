@@ -1087,12 +1087,15 @@ static DWORD WINAPI scheduler_thread_impl(LPVOID param) {
                     cd->checkpoint_bytes = ck_job_bytes;
                 if (ck_begin_ms + ck_write_ms >= ENGINE_CHECKPOINT_SLOW_MS)
                     LOGW(LOG_MOD_ENGINE,
-                         "dl#%u checkpoint held the engine lock for %lu ms (copy %lu ms, state file %lu ms); "
-                         "the data flush of %lu ms ran without the lock",
+                         "dl#%u checkpoint held the engine lock for %lu ms (copy %lu ms, rename %lu ms)",
                          ck_job.dl_id, (unsigned long)(ck_begin_ms + ck_write_ms),
-                         (unsigned long)ck_begin_ms, (unsigned long)ck_write_ms,
-                         (unsigned long)ck_flush_ms);
+                         (unsigned long)ck_begin_ms, (unsigned long)ck_write_ms);
             }
+            /* what ran without the lock: shown when it was slow, so a slow disk is visible in the log */
+            if (ck_flush_ms >= 200u)
+                LOGI(LOG_MOD_ENGINE,
+                     "dl#%u checkpoint disk work outside the lock: data flush %lu ms, state file %lu ms",
+                     ck_job.dl_id, (unsigned long)ck_job.flush_ms, (unsigned long)ck_job.tmp_ms);
             resume_checkpoint_release(&ck_job);
         }
 
